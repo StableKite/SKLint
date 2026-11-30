@@ -1254,10 +1254,12 @@ fn run_try_blocks(
         exception_boundary_def_indices(lines, defs, &config.exception_boundary_functions);
     for line in lines {
         let trimmed = line.code.trim_start();
-        if trimmed.starts_with("try:")
-            || trimmed.starts_with("except")
-            || trimmed.starts_with("finally:")
-        {
+        let starts_except_clause = trimmed.strip_prefix("except").is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_none_or(|ch| !is_identifier_continue(ch))
+        });
+        if trimmed.starts_with("try:") || starts_except_clause || trimmed.starts_with("finally:") {
             let current_def = defs
                 .iter()
                 .enumerate()
@@ -3101,6 +3103,49 @@ mod tests {
         return None
 "#;
         assert!(codes(source, true).contains(&"SK506".to_string()));
+    }
+
+    #[test]
+    fn sk506_ignores_identifiers_that_start_with_except() {
+        let source = concat!(
+            "def render():\n",
+            "    exception_spec: str = ''\n",
+            "    exceptional_case = False\n",
+            "    except_ = exception_spec\n",
+            "    exceptЖ = except_\n",
+            "    except\u{301} = exceptЖ\n",
+            "    try:\n",
+            "        parse()\n",
+            "    except(ValueError):\n",
+            "        parse_fallback()\n",
+            "\n",
+            "def render_group():\n",
+            "    try:\n",
+            "        parse()\n",
+            "    except* ValueError:\n",
+            "        parse_fallback()\n",
+            "\n",
+            "def render_bare():\n",
+            "    try:\n",
+            "        parse()\n",
+            "    except:\n",
+            "        parse_fallback()\n",
+        );
+        let report = analyze(AnalysisInput {
+            path: PathBuf::from("example.py"),
+            source: source.to_string(),
+            vscode_config: VscodeConfig {
+                strict: Some(true),
+                ..VscodeConfig::default()
+            },
+        });
+        let actual: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "SK506")
+            .map(|diagnostic| diagnostic.line)
+            .collect();
+        assert_eq!(actual, [7, 9, 13, 15, 19, 21]);
     }
 
     #[test]
