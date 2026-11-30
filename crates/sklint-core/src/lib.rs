@@ -5,6 +5,7 @@
 //! the syntax layer so consumers can embed the analyzer directly.
 
 pub mod analyzer;
+mod ast_reexport;
 pub mod blank_lines;
 pub mod comments;
 pub mod config;

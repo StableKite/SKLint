@@ -886,6 +886,7 @@ fn run_from_import_only(
     lines: &[LineInfo],
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let mut ast_reexport = None;
     for line in lines {
         let trimmed = line.code.trim_start();
         if !trimmed.starts_with("import ") {
@@ -908,6 +909,14 @@ fn run_from_import_only(
         }
         let module = modules[0];
         if module == "sys" && sys_import_is_runtime_guard_allowed(source) {
+            continue;
+        }
+        if module == "ast"
+            && line.indent == 0
+            && *ast_reexport
+                .get_or_insert_with(|| crate::ast_reexport::reexport_line(source, display_path))
+                == Some(line.no)
+        {
             continue;
         }
         diagnostics.push(Diagnostic::new(
@@ -3573,6 +3582,64 @@ print(sys.executable)
     fn sk404_reports_call_trailing_comma_even_with_single_argument() {
         let found = codes("result = call(value,)\n", false);
         assert!(found.contains(&"SK404".to_string()));
+    }
+
+    #[test]
+    fn sk502_allows_only_the_proven_ast_import_line() {
+        for exports in [
+            "__all__ = ('ast', 'parse_node')",
+            "__all__: tuple[str, ...] = ('ast', 'parse_node')",
+            "__all__ = ['ast', 'parse_node']",
+        ] {
+            let source = format!(
+                "import ast  # stdlib module export\nimport os\n\n{exports}\n\n\
+                def parse_node(node: ast.AST) -> ast.expr:\n    return ast.parse('42', mode='eval').body\n"
+            );
+            let actual: Vec<_> = analyze(AnalysisInput {
+                path: PathBuf::from("example.py"),
+                source,
+                vscode_config: VscodeConfig::default(),
+            })
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "SK502")
+            .map(|diagnostic| diagnostic.line)
+            .collect();
+            assert_eq!(actual, [2], "{exports}");
+        }
+    }
+
+    #[test]
+    fn sk502_rejects_ast_reexports_with_shadowed_or_nonliteral_bindings() {
+        for source in [
+            "import ast\n",
+            "import ast\n__all__ = ('parse_node',)\n",
+            "import ast\n__all__ = make_exports('ast')\n",
+            "import ast\n__all__ = ('ast', *extra)\n",
+            "import ast\nif enabled:\n    __all__ = ('ast',)\n",
+            "import ast\n__all__ = ['ast']\n__all__.clear()\n",
+            "import ast\n__all__ = ['ast']\nalias = __all__\nalias.clear()\n",
+            "import ast\n__all__ = ('ast',)\n__all__ = other\n",
+            "import ast\n__all__ = ('ast',)\nast = other\n",
+            "import ast\n__all__ = ('ast',)\n( ast := other )\n",
+            "import ast\n__all__ = ('ast',)\ndel ast\n",
+            "import ast\n__all__ = ('ast',)\nfrom elsewhere import substitute as ast\n",
+            "import ast\n__all__ = ('ast',)\nfrom elsewhere import *\n",
+            "import ast\n__all__ = ('ast',)\nif enabled:\n    ast = other\n",
+            "import ast\n__all__ = ('ast',)\ndef shadow():\n    global ast\n    ast = other\n",
+            "import ast\n__all__ = ('ast',)\nglobals()['ast'] = other\n",
+            "import ast\n__all__ = ('ast',)\nａｓｔ = other\n",
+            "import ast\nimport ast\n__all__ = ('ast',)\n",
+            "import ast as ast\n__all__ = ('ast',)\n",
+            "import ast as tree\n__all__ = ('tree',)\n",
+            "import ast, os\n__all__ = ('ast',)\n",
+            "if enabled:\n    import ast\n__all__ = ('ast',)\n",
+        ] {
+            assert!(
+                codes(source, false).iter().any(|code| code == "SK502"),
+                "{source}"
+            );
+        }
     }
 
     #[test]
