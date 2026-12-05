@@ -71,6 +71,14 @@ impl<B: KnownBinding> ScopeDefinitions<B> {
         self.forget_locals(bindings);
     }
 
+    pub(crate) fn has_star_import(&self) -> bool {
+        self.star_import
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.keys().map(String::as_str)
+    }
+
     pub(crate) fn forget_locals(&self, bindings: &mut Bindings<B>) {
         bindings.retain(|name, _| !self.names.contains_key(name));
     }

@@ -208,6 +208,12 @@ pub const ALL_RULES: &[Rule] = &[
         summary: "Weak references and explicit weak-reference slots are forbidden in strict mode",
     },
     Rule {
+        code: "SK516",
+        name: "RepeatedAncestorPathWord",
+        level: RuleLevel::Normal,
+        summary: "Python source paths should not repeat whole words from ancestor directories",
+    },
+    Rule {
         code: "SK507",
         name: "RaiseHotPath",
         level: RuleLevel::Normal,

@@ -1,3 +1,5 @@
+mod path_rules;
+
 use regex::Regex;
 use sklint_core::{
     analyze,
@@ -72,6 +74,7 @@ impl PydoclintNativeOverrides {
 #[derive(Debug, Clone)]
 struct FormatArgs {
     check: bool,
+    rename_paths: bool,
     stdin_filename: Option<PathBuf>,
     vscode_config: VscodeConfig,
     paths: Vec<PathBuf>,
@@ -266,6 +269,7 @@ fn parse_check_args(raw: Vec<String>) -> Result<CheckArgs, String> {
 
 fn parse_format_args(raw: Vec<String>) -> Result<FormatArgs, String> {
     let mut check = false;
+    let mut rename_paths = false;
     let mut stdin_filename = None;
     let mut vscode_config = VscodeConfig::default();
     let mut paths = Vec::new();
@@ -275,6 +279,7 @@ fn parse_format_args(raw: Vec<String>) -> Result<FormatArgs, String> {
         let (name, inline_value) = split_option(&raw[idx]);
         match name {
             "--check" => check = true,
+            "--rename-paths" if inline_value.is_none() => rename_paths = true,
             "--stdin-filename" => {
                 let value = take_required_value(&raw, &mut idx, inline_value, "--stdin-filename")?;
                 stdin_filename = Some(PathBuf::from(value));
@@ -337,6 +342,7 @@ fn parse_format_args(raw: Vec<String>) -> Result<FormatArgs, String> {
 
     Ok(FormatArgs {
         check,
+        rename_paths,
         stdin_filename,
         vscode_config,
         paths,
@@ -617,6 +623,7 @@ fn run_check(args: CheckArgs) -> Result<i32, String> {
     if args.fix {
         run_format(FormatArgs {
             check: false,
+            rename_paths: false,
             stdin_filename: args.stdin_filename.clone(),
             vscode_config: shared_vscode_config.clone(),
             paths: args.paths.clone(),
@@ -633,7 +640,19 @@ fn run_check(args: CheckArgs) -> Result<i32, String> {
         )
     })?;
 
-    let mut diagnostics = Vec::new();
+    let path_inputs: Vec<_> = args
+        .paths
+        .iter()
+        .map(|path| {
+            if path == Path::new("-") {
+                args.stdin_filename.as_ref().unwrap_or(path)
+            } else {
+                path
+            }
+        })
+        .cloned()
+        .collect();
+    let mut diagnostics = path_rules::check(&path_inputs, &shared_vscode_config, &exclude)?;
     let mut scanned_files = Vec::new();
     for path in &args.paths {
         if path == Path::new("-") {
@@ -961,6 +980,9 @@ fn path_to_posix(path: &Path) -> String {
 }
 
 fn run_format(args: FormatArgs) -> Result<i32, String> {
+    if args.rename_paths {
+        return path_rules::format(&args.paths, &args.vscode_config, args.check);
+    }
     let mut shared_vscode_config = args.vscode_config.clone();
     if shared_vscode_config
         .pydoclint_inferred_config_context
@@ -1217,9 +1239,10 @@ fn collect_python_files(root: &Path) -> Result<Vec<PathBuf>, String> {
             if file_name.starts_with('.') || file_name == "target" || file_name == "node_modules" {
                 continue;
             }
-            if path.is_dir() {
+            let file_type = entry.file_type().map_err(|error| error.to_string())?;
+            if file_type.is_dir() {
                 stack.push(path);
-            } else if is_python_file(&path) {
+            } else if file_type.is_file() && is_python_file(&path) {
                 files.push(path);
             }
         }
@@ -1381,7 +1404,7 @@ Usage:
   sklint check [OPTIONS] [PATHS...]
   sklint check --fix [PATHS...]
   sklint check --format json --stdin-filename path/to/file.py -
-  sklint format [--check] [PATHS...]
+  sklint format [--check] [--rename-paths] [PATHS...]
   sklint format --stdin-filename path/to/file.py -
   sklint rules
   sklint explain SK601
@@ -1409,6 +1432,9 @@ Docstring compatibility config/native options (legacy pydoclint names accepted):
   -q, --quiet                        Suppress informational baseline messages
   -sfn, --show-filenames-in-every-violation-message[=BOOL]
   --group-filenames                  Group text diagnostics below each filename
+
+Format options:
+  --rename-paths                     Apply SK516 path changes; --check previews them
 
 Docstring semantic options (legacy pydoclint names accepted):
   --style google|numpy|sphinx
