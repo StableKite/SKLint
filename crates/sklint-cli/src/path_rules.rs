@@ -2,7 +2,8 @@ use regex::Regex;
 use sklint_core::config::{load_pyproject_for_file, parse_inline_config};
 use sklint_core::diagnostic::Span;
 use sklint_core::module_refactor::{
-    append_to_init, module_bindings, rewrite_imports, InitReexports, ModuleMove,
+    append_to_init, check_merge_source, eager_imports, module_bindings, rewrite_imports,
+    InitReexports, ModuleMove,
 };
 use sklint_core::{Diagnostic, EffectiveConfig, VscodeConfig};
 use std::collections::{BTreeMap, BTreeSet};
@@ -385,6 +386,98 @@ fn read_source(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|error| format!("{}: {error}", display(path)))
 }
 
+fn check_package_member(edit: &Edit, originals: &BTreeMap<PathBuf, String>) -> Result<(), String> {
+    let Some(parent) = edit.issue.path.parent() else {
+        return Ok(());
+    };
+    let member = if edit.issue.directory {
+        Path::file_name
+    } else {
+        Path::file_stem
+    };
+    let old_name = member(&edit.issue.path).and_then(|name| name.to_str());
+    let new_name = (!edit.issue.into_init)
+        .then(|| member(&edit.target).and_then(|name| name.to_str()))
+        .flatten();
+    for extension in ["py", "pyi"] {
+        let init = parent.join(format!("__init__.{extension}"));
+        if let Some(source) = originals.get(&init) {
+            let names = module_bindings(&display(&init), source)
+                .map_err(|error| format!("{}: {error}", display(&init)))?;
+            if names.contains("__getattr__") {
+                return Err(format!(
+                    "{} dynamically supplies package members through __getattr__",
+                    display(&init)
+                ));
+            }
+            if let Some(name) = [old_name, new_name]
+                .into_iter()
+                .flatten()
+                .find(|name| names.contains(*name))
+            {
+                return Err(format!(
+                    "{} already defines package member {name}",
+                    display(&init)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_initializer_order(
+    edit: &Edit,
+    movement: &ModuleMove,
+    originals: &BTreeMap<PathBuf, String>,
+) -> Result<(), String> {
+    if !originals.contains_key(&edit.target) {
+        return Ok(());
+    }
+    let root = &edit.issue.root;
+    let package = package_for(root, &edit.target)?;
+    let declarations = module_bindings(&display(&edit.issue.path), &originals[&edit.issue.path])?;
+    let added: BTreeSet<_> = declarations
+        .into_iter()
+        .map(|name| format!("{package}.{name}"))
+        .collect();
+    let modules: BTreeMap<_, _> = originals
+        .keys()
+        .filter(|file| file.extension() == edit.target.extension())
+        .filter_map(|file| module_path(root, file, false).map(|name| (name, file)))
+        .collect();
+    let mut pending = vec![edit.target.as_path()];
+    let mut seen = BTreeSet::new();
+    while let Some(file) = pending.pop() {
+        if !seen.insert(file) {
+            continue;
+        }
+        let source = &originals[file];
+        let package = package_for(root, file)?;
+        for imported in eager_imports(&display(file), source, &package)? {
+            let mut module = imported.as_str();
+            loop {
+                if added.contains(module) || module == movement.old {
+                    if file != edit.target {
+                        return Err(format!(
+                            "{} loads {}, which imports {module} before the new definitions are available",
+                            display(&edit.target),
+                            display(file)
+                        ));
+                    }
+                    // Direct re-exports are checked separately during the import rewrite.
+                } else if let Some(path) = modules.get(module) {
+                    pending.push(path);
+                }
+                let Some((parent, _)) = module.rsplit_once('.') else {
+                    break;
+                };
+                module = parent;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn plan(issues: Vec<Repetition>) -> Result<Plan, String> {
     let mut paths = plan_paths(issues)?;
     let roots: BTreeSet<_> = paths.iter().map(|edit| edit.issue.root.clone()).collect();
@@ -420,13 +513,27 @@ fn plan(issues: Vec<Repetition>) -> Result<Plan, String> {
             .filter(|file| project_root(file, false, &root).as_deref() == Some(root.as_path()))
             .map(|file| read_source(&file).map(|source| (file, source)))
             .collect::<Result<_, _>>()?;
-        for edit in &own {
+        for (edit, movement) in own.iter().zip(&moves) {
             if !edit.issue.directory && !originals.contains_key(&edit.issue.path) {
                 return Err(format!(
                     "{CODE} {}: source is outside the project scan",
                     display(&edit.issue.path)
                 ));
             }
+            let guard = || {
+                check_package_member(edit, &originals)?;
+                if edit.issue.into_init {
+                    let existing = originals.get(&edit.target).map_or("", String::as_str);
+                    check_merge_source(
+                        &display(&edit.issue.path),
+                        existing,
+                        &originals[&edit.issue.path],
+                    )?;
+                    check_initializer_order(edit, movement, &originals)?;
+                }
+                Ok::<_, String>(())
+            };
+            guard().map_err(|error| format!("{CODE} {}: {error}", display(&edit.issue.path)))?;
         }
         let mut contents = BTreeMap::new();
         for (file, source) in &originals {
@@ -712,6 +819,68 @@ fn replace_file(path: &Path, source: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_renames_which_change_package_member_resolution() {
+        let root = Path::new("workspace");
+        let path = root.join("serial/serial_socket.py");
+        let issue = repetition(&path, root, false).unwrap();
+        let edit = Edit {
+            target: issue.target.clone().unwrap(),
+            issue,
+            merge: None,
+        };
+        for binding in ["serial_socket", "socket", "__getattr__"] {
+            let originals = BTreeMap::from([(
+                root.join("serial/__init__.py"),
+                format!("{binding} = sentinel\n"),
+            )]);
+            assert!(check_package_member(&edit, &originals)
+                .unwrap_err()
+                .contains(binding));
+        }
+    }
+
+    #[test]
+    fn refuses_merge_when_an_eager_dependency_imports_the_old_module() {
+        let root = Path::new("workspace");
+        let path = root.join("serial/serial.py");
+        let issue = repetition(&path, root, false).unwrap();
+        let edit = Edit {
+            target: issue.target.clone().unwrap(),
+            issue,
+            merge: None,
+        };
+        let movement = ModuleMove {
+            old: "serial.serial".into(),
+            new: "serial".into(),
+            into_init: true,
+        };
+        let dependency = root.join("serial/consumer.py");
+        let mut originals = BTreeMap::from([
+            (edit.target.clone(), "from .consumer import result\n".into()),
+            (
+                dependency.clone(),
+                "from .serial import Worker\nresult = Worker\n".into(),
+            ),
+            (path, "class Worker: pass\n".into()),
+        ]);
+        assert!(check_initializer_order(&edit, &movement, &originals)
+            .unwrap_err()
+            .contains("serial.serial before the new definitions are available"));
+        originals.insert(
+            dependency.clone(),
+            "from . import Worker\nresult = Worker\n".into(),
+        );
+        assert!(check_initializer_order(&edit, &movement, &originals)
+            .unwrap_err()
+            .contains("serial.Worker before the new definitions are available"));
+        originals.insert(
+            dependency,
+            "def result():\n    from .serial import Worker\n    return Worker\n".into(),
+        );
+        assert!(check_initializer_order(&edit, &movement, &originals).is_ok());
+    }
 
     #[test]
     fn restores_imports_and_previous_moves_when_a_destination_appears() {

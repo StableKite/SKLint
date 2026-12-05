@@ -29,6 +29,54 @@ pub fn module_bindings(path: &str, source: &str) -> Result<BTreeSet<String>, Str
     Ok(definitions.names().map(str::to_owned).collect())
 }
 
+/// Module names that could be loaded while executing a module body.
+pub fn eager_imports(path: &str, source: &str, package: &str) -> Result<BTreeSet<String>, String> {
+    let ast = PythonAst::parse(source, path).map_err(|error| error.to_string())?;
+    let mut imports = EagerImports {
+        package,
+        modules: BTreeSet::new(),
+    };
+    for stmt in ast.suite {
+        imports.visit_stmt(stmt);
+    }
+    Ok(imports.modules)
+}
+
+struct EagerImports<'a> {
+    package: &'a str,
+    modules: BTreeSet<String>,
+}
+
+impl Visitor for EagerImports<'_> {
+    fn visit_stmt_import(&mut self, node: ast::StmtImport) {
+        self.modules
+            .extend(node.names.into_iter().map(|alias| alias.name.to_string()));
+    }
+
+    fn visit_stmt_import_from(&mut self, node: ast::StmtImportFrom) {
+        let level = node.level.map_or(0, |level| level.to_usize());
+        let module = node.module.as_ref().map_or("", |name| name.as_str());
+        if let Some(base) = absolute(self.package, level, module) {
+            self.modules.extend(
+                node.names
+                    .into_iter()
+                    .map(|alias| format!("{base}.{}", alias.name)),
+            );
+            self.modules.insert(base);
+        }
+    }
+
+    fn visit_stmt_function_def(&mut self, _: ast::StmtFunctionDef) {}
+
+    fn visit_stmt_async_function_def(&mut self, _: ast::StmtAsyncFunctionDef) {}
+
+    fn visit_match_case(&mut self, node: ast::MatchCase) {
+        for stmt in node.body {
+            self.visit_stmt(stmt);
+        }
+    }
+}
+
 /// Map an original dotted name directly to its final location.
 fn destination<'a>(name: &str, moves: &'a [ModuleMove]) -> Option<(&'a ModuleMove, String)> {
     let (movement, suffix) = moves
@@ -458,6 +506,16 @@ impl Visitor for Rewrite<'_> {
             let name = alias.name.as_str();
             let local = binding(alias, true);
             self.import_tokens(alias.range);
+            if self
+                .reexports
+                .as_ref()
+                .is_some_and(|merge| merge.old_module == name)
+            {
+                self.error = Some(
+                    "the initializer imports its source module before the appended code".into(),
+                );
+                return;
+            }
             if let Some((_, new)) = destination(name, self.moves) {
                 let unaliased_dotted = alias.asname.is_none() && name.contains('.');
                 if unaliased_dotted && new.split('.').next() != Some(local) {
@@ -495,16 +553,27 @@ impl Visitor for Rewrite<'_> {
         for alias in &node.names {
             let name = alias.name.as_str();
             if name == "*"
-                && base_move
-                    .as_ref()
-                    .is_some_and(|(movement, _)| movement.into_init)
+                && self
+                    .moves
+                    .iter()
+                    .any(|movement| movement.into_init && movement.new == new_base)
             {
                 self.error = Some(format!(
-                    "star import from {base} would acquire the package namespace"
+                    "star import from {base} could acquire different package members"
                 ));
                 return;
             }
             let full = format!("{base}.{name}");
+            if self
+                .reexports
+                .as_ref()
+                .is_some_and(|merge| merge.old_module == full)
+            {
+                self.error = Some(
+                    "the initializer imports its source module before the appended code".into(),
+                );
+                return;
+            }
             let local = binding(alias, false);
             if known_module(&full, self.moves) {
                 self.import_tokens(alias.range);
