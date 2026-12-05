@@ -1,7 +1,9 @@
 use regex::Regex;
 use sklint_core::config::{load_pyproject_for_file, parse_inline_config};
 use sklint_core::diagnostic::Span;
-use sklint_core::module_refactor::{append_to_init, module_references, ModuleReference};
+use sklint_core::module_refactor::{
+    append_to_init, module_bindings, rewrite_imports, InitReexports, ModuleMove,
+};
 use sklint_core::{Diagnostic, EffectiveConfig, VscodeConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -225,28 +227,6 @@ fn module_path(root: &Path, path: &Path, directory: bool) -> Option<String> {
     Some(components.join("."))
 }
 
-fn project_references(root: &Path) -> Result<BTreeSet<ModuleReference>, String> {
-    let mut references = BTreeSet::new();
-    for file in crate::files_for_path(root)? {
-        let Some(module) = module_path(root, &file, false) else {
-            continue;
-        };
-        let package = if file.file_stem().and_then(|stem| stem.to_str()) == Some("__init__") {
-            module.as_str()
-        } else {
-            module.rsplit_once('.').map_or("", |(package, _)| package)
-        };
-        let package: Vec<_> = package.split('.').filter(|part| !part.is_empty()).collect();
-        let source =
-            fs::read_to_string(&file).map_err(|error| format!("{}: {error}", display(&file)))?;
-        references.extend(
-            module_references(&display(&file), &source, &package)
-                .map_err(|error| format!("{}: {error}", display(&file)))?,
-        );
-    }
-    Ok(references)
-}
-
 struct Merge {
     original: String,
     appended: String,
@@ -287,9 +267,8 @@ fn require_regular(path: &Path, directory: bool) -> Result<(), String> {
     }
 }
 
-fn plan(issues: Vec<Repetition>) -> Result<Vec<Edit>, String> {
+fn plan_paths(issues: Vec<Repetition>) -> Result<Vec<Edit>, String> {
     let mut targets = BTreeSet::new();
-    let mut references = BTreeMap::new();
     let mut destinations = BTreeMap::new();
     let mut edits = Vec::new();
     for issue in issues {
@@ -312,32 +291,6 @@ fn plan(issues: Vec<Repetition>) -> Result<Vec<Edit>, String> {
         while let Some(parent) = entry.filter(|path| *path != issue.root) {
             require_regular(parent, true)?;
             entry = parent.parent();
-        }
-
-        let old = module_path(&issue.root, &issue.path, issue.directory)
-            .filter(|module| !module.is_empty())
-            .ok_or_else(|| failure("cannot determine the Python module name"))?;
-        let refs = match references.entry(issue.root.clone()) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(project_references(&issue.root)?)
-            }
-        };
-        let within_old = |name: &str| {
-            name == old
-                || name
-                    .strip_prefix(&old)
-                    .is_some_and(|rest| rest.starts_with('.'))
-        };
-        if let Some(reference) = refs.iter().find(|reference| {
-            within_old(&reference.name)
-                && !(issue.directory
-                    && reference.relative_anchor.as_deref().is_some_and(within_old))
-        }) {
-            return Err(failure(&format!(
-                "project source still references {}",
-                reference.name
-            )));
         }
 
         if !issue.into_init {
@@ -370,7 +323,7 @@ fn plan(issues: Vec<Repetition>) -> Result<Vec<Edit>, String> {
             }
         }
 
-        let merge = if entry_exists(&target).map_err(|error| failure(&error.to_string()))? {
+        if entry_exists(&target).map_err(|error| failure(&error.to_string()))? {
             if !issue.into_init {
                 return Err(failure(&format!(
                     "destination {} already exists",
@@ -378,28 +331,232 @@ fn plan(issues: Vec<Repetition>) -> Result<Vec<Edit>, String> {
                 )));
             }
             require_regular(&target, false)?;
-            let original =
-                fs::read_to_string(&target).map_err(|error| failure(&error.to_string()))?;
-            let incoming =
-                fs::read_to_string(&issue.path).map_err(|error| failure(&error.to_string()))?;
-            let appended = append_to_init(&display(&target), &original, &incoming)
-                .map_err(|error| failure(&error))?;
-            Some(Merge {
-                original,
-                appended,
-                incoming,
-            })
-        } else {
-            None
-        };
+        }
         edits.push(Edit {
             issue,
             target,
-            merge,
+            merge: None,
         });
     }
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.issue.path.components().count()));
     Ok(edits)
+}
+
+struct TextChange {
+    path: PathBuf,
+    before: String,
+    after: String,
+}
+
+struct Plan {
+    paths: Vec<Edit>,
+    imports: Vec<TextChange>,
+}
+
+fn relocated(path: &Path, edits: &[Edit]) -> PathBuf {
+    let mut result = path.to_path_buf();
+    for edit in edits {
+        if result == edit.issue.path {
+            result = edit.target.clone();
+        } else if edit.issue.directory {
+            if let Ok(suffix) = result.strip_prefix(&edit.issue.path) {
+                result = edit.target.join(suffix);
+            }
+        }
+    }
+    result
+}
+
+fn package_for(root: &Path, path: &Path) -> Result<String, String> {
+    let module = module_path(root, path, false)
+        .ok_or_else(|| format!("{CODE} {}: cannot resolve the module path", display(path)))?;
+    let package = if path.file_stem().and_then(|stem| stem.to_str()) == Some("__init__") {
+        module.clone()
+    } else {
+        module
+            .rsplit_once('.')
+            .map_or(String::new(), |(package, _)| package.to_owned())
+    };
+    Ok(package)
+}
+
+fn read_source(path: &Path) -> Result<String, String> {
+    require_regular(path, false)?;
+    fs::read_to_string(path).map_err(|error| format!("{}: {error}", display(path)))
+}
+
+fn plan(issues: Vec<Repetition>) -> Result<Plan, String> {
+    let mut paths = plan_paths(issues)?;
+    let roots: BTreeSet<_> = paths.iter().map(|edit| edit.issue.root.clone()).collect();
+    let mut imports = Vec::new();
+    for root in roots {
+        let own: Vec<_> = paths
+            .iter()
+            .filter(|edit| edit.issue.root == root)
+            .collect();
+        let moves: Vec<_> = own
+            .iter()
+            .map(|edit| {
+                let old = module_path(&root, &edit.issue.path, edit.issue.directory);
+                let final_path = relocated(&edit.issue.path, &paths);
+                let new = module_path(&root, &final_path, edit.issue.directory);
+                match (old, new) {
+                    (Some(old), Some(new)) if !old.is_empty() && !new.is_empty() => {
+                        Ok(ModuleMove {
+                            old,
+                            new,
+                            into_init: edit.issue.into_init,
+                        })
+                    }
+                    _ => Err(format!(
+                        "{CODE} {}: cannot resolve both module names",
+                        display(&edit.issue.path)
+                    )),
+                }
+            })
+            .collect::<Result<_, String>>()?;
+        let originals: BTreeMap<_, _> = crate::files_for_path(&root)?
+            .into_iter()
+            .filter(|file| project_root(file, false, &root).as_deref() == Some(root.as_path()))
+            .map(|file| read_source(&file).map(|source| (file, source)))
+            .collect::<Result<_, _>>()?;
+        for edit in &own {
+            if !edit.issue.directory && !originals.contains_key(&edit.issue.path) {
+                return Err(format!(
+                    "{CODE} {}: source is outside the project scan",
+                    display(&edit.issue.path)
+                ));
+            }
+        }
+        let mut contents = BTreeMap::new();
+        for (file, source) in &originals {
+            let old_package = package_for(&root, file)?;
+            let target = relocated(file, &paths);
+            let new_package = package_for(&root, &target)?;
+            let export_source = own
+                .iter()
+                .zip(&moves)
+                .find(|(edit, _)| edit.issue.into_init && edit.target == *file)
+                .map(|(edit, movement)| {
+                    let source = originals.get(&edit.issue.path).ok_or_else(|| {
+                        format!(
+                            "{} is outside the project source scan",
+                            display(&edit.issue.path)
+                        )
+                    })?;
+                    module_bindings(&display(&edit.issue.path), source)
+                        .map(|names| (movement.old.as_str(), names))
+                })
+                .transpose()?;
+            let reexports = export_source.as_ref().map(|(module, names)| InitReexports {
+                old_module: module,
+                exported: names,
+            });
+            let rewritten = rewrite_imports(
+                &display(file),
+                source,
+                &old_package,
+                &new_package,
+                &moves,
+                reexports,
+            )
+            .map_err(|error| format!("{CODE} {}: {error}", display(file)))?;
+            if rewritten != *source {
+                contents.insert(file.clone(), rewritten);
+            }
+        }
+        for edit in paths
+            .iter_mut()
+            .filter(|edit| edit.issue.root == root && edit.issue.into_init)
+        {
+            if let Some(original) = originals.get(&edit.target) {
+                let incoming = originals.get(&edit.issue.path).ok_or_else(|| {
+                    format!("{} changed after discovery", display(&edit.issue.path))
+                })?;
+                let added = contents.remove(&edit.issue.path);
+                let existing = contents.remove(&edit.target);
+                let appended = append_to_init(
+                    &display(&edit.target),
+                    existing.as_deref().unwrap_or(original),
+                    added.as_deref().unwrap_or(incoming),
+                )
+                .map_err(|error| format!("{CODE} {}: {error}", display(&edit.issue.path)))?;
+                edit.merge = Some(Merge {
+                    original: original.clone(),
+                    appended,
+                    incoming: incoming.clone(),
+                });
+            }
+        }
+        imports.extend(contents.into_iter().map(|(path, after)| {
+            let before = originals[&path].clone();
+            TextChange {
+                path,
+                before,
+                after,
+            }
+        }));
+    }
+    Ok(Plan { paths, imports })
+}
+
+impl TextChange {
+    fn apply(&self) -> io::Result<()> {
+        replace_if_unchanged(&self.path, &self.before, &self.after)
+    }
+
+    fn undo(&self) -> io::Result<()> {
+        replace_if_unchanged(&self.path, &self.after, &self.before)
+    }
+}
+
+fn replace_if_unchanged(path: &Path, before: &str, after: &str) -> io::Result<()> {
+    if fs::read(path)? != before.as_bytes() {
+        return Err(io::Error::other(
+            "the source changed during path formatting",
+        ));
+    }
+    replace_file(path, after)
+}
+
+impl Plan {
+    fn apply(&self) -> Result<(), String> {
+        let mut changed = 0;
+        let mut moved = 0;
+        let result: Result<(), String> = (|| {
+            for edit in &self.imports {
+                edit.apply()
+                    .map_err(|error| format!("{}: {error}", display(&edit.path)))?;
+                changed += 1;
+            }
+            for edit in &self.paths {
+                edit.apply()
+                    .map_err(|error| format!("{}: {error}", display(&edit.issue.path)))?;
+                moved += 1;
+            }
+            Ok(())
+        })();
+        if let Err(mut failure) = result {
+            for edit in self.paths[..moved].iter().rev() {
+                if let Err(error) = edit.undo() {
+                    failure.push_str(&format!(
+                        "\nCould not restore {}: {error}",
+                        display(&edit.issue.path)
+                    ));
+                }
+            }
+            for edit in self.imports[..changed].iter().rev() {
+                if let Err(error) = edit.undo() {
+                    failure.push_str(&format!(
+                        "\nCould not restore {}: {error}",
+                        display(&edit.path)
+                    ));
+                }
+            }
+            return Err(failure);
+        }
+        Ok(())
+    }
 }
 
 fn lock_project(root: &Path) -> Result<fs::File, String> {
@@ -444,24 +601,26 @@ pub(super) fn format(
             locks.push(lock_project(root)?);
         }
     }
-    let edits = plan(issues)?;
-    for edit in &edits {
+    let plan = plan(issues)?;
+    if !check {
+        plan.apply()?;
+    }
+    for edit in &plan.paths {
         let verb = if edit.merge.is_some() {
             "append to"
         } else {
             "rename to"
         };
-        if !check {
-            edit.apply()
-                .map_err(|error| format!("{}: {error}", display(&edit.issue.path)))?;
-        }
         println!(
             "{CODE} {} {verb} {}",
             display(&edit.issue.path),
             display(&edit.target)
         );
     }
-    Ok(i32::from(check && !edits.is_empty()))
+    for edit in &plan.imports {
+        println!("{CODE} update imports in {}", display(&edit.path));
+    }
+    Ok(i32::from(check && !plan.paths.is_empty()))
 }
 
 impl Edit {
@@ -502,6 +661,29 @@ impl Edit {
         }
         Ok(())
     }
+    fn undo(&self) -> io::Result<()> {
+        if entry_exists(&self.issue.path)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "original path reappeared",
+            ));
+        }
+        if let Some(merge) = &self.merge {
+            if fs::read(&self.target)? != merge.appended.as_bytes() {
+                return Err(io::Error::other("the combined initializer changed"));
+            }
+            let mut original = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&self.issue.path)?;
+            original.write_all(merge.incoming.as_bytes())?;
+            original.sync_all()?;
+            replace_file(&self.target, &merge.original)?;
+        } else {
+            fs::rename(&self.target, &self.issue.path)?;
+        }
+        Ok(())
+    }
 }
 
 fn replace_file(path: &Path, source: &str) -> io::Result<()> {
@@ -530,6 +712,59 @@ fn replace_file(path: &Path, source: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_imports_and_previous_moves_when_a_destination_appears() {
+        let root = env::temp_dir().join(format!("sklint-path-rollback-{}", std::process::id()));
+        fs::create_dir(&root).expect("scratch project");
+        let caller = root.join("caller.py");
+        let before = "import serial.serial_a\n";
+        fs::write(&caller, before).unwrap();
+        let make_move = |name| {
+            let path = root.join(format!("serial_{name}.py"));
+            let target = root.join(format!("{name}.py"));
+            fs::write(&path, "pass\n").unwrap();
+            Edit {
+                issue: Repetition {
+                    path,
+                    root: root.clone(),
+                    target: Some(target.clone()),
+                    directory: false,
+                    into_init: false,
+                },
+                target,
+                merge: None,
+            }
+        };
+        let first = make_move("a");
+        let second = make_move("b");
+        fs::write(&second.target, "# another writer\n").unwrap();
+        let plan = Plan {
+            paths: vec![first, second],
+            imports: vec![TextChange {
+                path: caller.clone(),
+                before: before.to_owned(),
+                after: "import serial.a\n".to_owned(),
+            }],
+        };
+        assert!(plan.apply().is_err());
+        assert_eq!(fs::read_to_string(&caller).unwrap(), before);
+        assert!(plan.paths.iter().all(|edit| edit.issue.path.is_file()));
+        assert!(!plan.paths[0].target.exists());
+        assert_eq!(
+            fs::read_to_string(&plan.paths[1].target).unwrap(),
+            "# another writer\n"
+        );
+        for path in [
+            caller,
+            root.join("serial_a.py"),
+            root.join("serial_b.py"),
+            root.join("b.py"),
+        ] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn path_formatters_cannot_edit_the_same_project_concurrently() {
