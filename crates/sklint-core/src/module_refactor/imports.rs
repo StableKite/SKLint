@@ -29,15 +29,25 @@ pub fn module_bindings(path: &str, source: &str) -> Result<BTreeSet<String>, Str
     Ok(definitions.names().map(str::to_owned).collect())
 }
 
-/// Module names that could be loaded while executing a module body.
+/// Module names and qualified package members referenced during initialization.
 pub fn eager_imports(path: &str, source: &str, package: &str) -> Result<BTreeSet<String>, String> {
     let ast = PythonAst::parse(source, path).map_err(|error| error.to_string())?;
     let mut imports = EagerImports {
         package,
         modules: BTreeSet::new(),
+        aliases: BTreeMap::new(),
+        inspect_bodies: false,
+        calls_code: false,
     };
-    for stmt in ast.suite {
-        imports.visit_stmt(stmt);
+    for stmt in &ast.suite {
+        imports.visit_stmt(stmt.clone());
+    }
+    if imports.calls_code {
+        // A top-level call may invoke a function defined in this module.
+        imports.inspect_bodies = true;
+        for stmt in ast.suite {
+            imports.visit_stmt(stmt);
+        }
     }
     Ok(imports.modules)
 }
@@ -45,30 +55,141 @@ pub fn eager_imports(path: &str, source: &str, package: &str) -> Result<BTreeSet
 struct EagerImports<'a> {
     package: &'a str,
     modules: BTreeSet<String>,
+    aliases: BTreeMap<String, BTreeSet<String>>,
+    inspect_bodies: bool,
+    calls_code: bool,
 }
 
 impl Visitor for EagerImports<'_> {
     fn visit_stmt_import(&mut self, node: ast::StmtImport) {
-        self.modules
-            .extend(node.names.into_iter().map(|alias| alias.name.to_string()));
+        for alias in node.names {
+            let local = binding(&alias, true);
+            let name = alias.asname.as_ref().map_or(local, |_| alias.name.as_str());
+            self.aliases
+                .entry(local.to_owned())
+                .or_default()
+                .insert(name.to_owned());
+            self.modules.insert(alias.name.to_string());
+        }
     }
 
     fn visit_stmt_import_from(&mut self, node: ast::StmtImportFrom) {
         let level = node.level.map_or(0, |level| level.to_usize());
         let module = node.module.as_ref().map_or("", |name| name.as_str());
         if let Some(base) = absolute(self.package, level, module) {
-            self.modules.extend(
-                node.names
-                    .into_iter()
-                    .map(|alias| format!("{base}.{}", alias.name)),
-            );
+            for alias in node.names {
+                let name = format!("{base}.{}", alias.name);
+                self.aliases
+                    .entry(binding(&alias, false).to_owned())
+                    .or_default()
+                    .insert(name.clone());
+                self.modules.insert(name);
+            }
             self.modules.insert(base);
         }
     }
 
-    fn visit_stmt_function_def(&mut self, _: ast::StmtFunctionDef) {}
+    fn visit_expr_attribute(&mut self, node: ast::ExprAttribute) {
+        if let Some(qualifier) = qualified_name(&node.value) {
+            let (root, suffix) = qualifier.split_once('.').unwrap_or((&qualifier, ""));
+            if let Some(aliases) = self.aliases.get(root) {
+                let suffix = if suffix.is_empty() {
+                    String::new()
+                } else {
+                    format!(".{suffix}")
+                };
+                self.modules.extend(
+                    aliases
+                        .iter()
+                        .map(|name| format!("{name}{suffix}.{}", node.attr)),
+                );
+            }
+        }
+        self.generic_visit_expr_attribute(node);
+    }
 
-    fn visit_stmt_async_function_def(&mut self, _: ast::StmtAsyncFunctionDef) {}
+    fn visit_expr_call(&mut self, node: ast::ExprCall) {
+        self.calls_code = true;
+        self.generic_visit_expr_call(node);
+    }
+
+    fn visit_stmt_function_def(&mut self, mut node: ast::StmtFunctionDef) {
+        self.calls_code |= !node.decorator_list.is_empty();
+        if !self.inspect_bodies {
+            node.body.clear();
+        }
+        self.generic_visit_stmt_function_def(node);
+    }
+
+    fn visit_stmt_async_function_def(&mut self, mut node: ast::StmtAsyncFunctionDef) {
+        self.calls_code |= !node.decorator_list.is_empty();
+        if !self.inspect_bodies {
+            node.body.clear();
+        }
+        self.generic_visit_stmt_async_function_def(node);
+    }
+
+    fn visit_match_case(&mut self, node: ast::MatchCase) {
+        for stmt in node.body {
+            self.visit_stmt(stmt);
+        }
+    }
+}
+
+pub fn mutates_member(path: &str, source: &str, members: &[&str]) -> Result<bool, String> {
+    let ast = PythonAst::parse(source, path).map_err(|error| error.to_string())?;
+    let mut visitor = MemberWrites {
+        members,
+        found: false,
+    };
+    for stmt in ast.suite {
+        visitor.visit_stmt(stmt);
+        if visitor.found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+struct MemberWrites<'a> {
+    members: &'a [&'a str],
+    found: bool,
+}
+
+impl MemberWrites<'_> {
+    fn possibly_matches(&self, key: &ast::Expr) -> bool {
+        match key {
+            ast::Expr::Constant(node) => {
+                matches!(&node.value, ast::Constant::Str(name) if self.members.contains(&name.as_str()))
+            }
+            _ => true,
+        }
+    }
+}
+
+impl Visitor for MemberWrites<'_> {
+    fn visit_expr_attribute(&mut self, node: ast::ExprAttribute) {
+        self.found |= node.ctx != ExprContext::Load && self.members.contains(&node.attr.as_str());
+        self.generic_visit_expr_attribute(node);
+    }
+
+    fn visit_expr_subscript(&mut self, node: ast::ExprSubscript) {
+        self.found |= node.ctx != ExprContext::Load
+            && matches!(node.value.as_ref(), ast::Expr::Attribute(attr) if attr.attr.as_str() == "__dict__")
+            && self.possibly_matches(&node.slice);
+        self.generic_visit_expr_subscript(node);
+    }
+
+    fn visit_expr_call(&mut self, node: ast::ExprCall) {
+        self.found |= matches!(
+            crate::python_ast::final_name(&node.func),
+            Some("setattr" | "delattr")
+        ) && node
+            .args
+            .get(1)
+            .is_none_or(|key| self.possibly_matches(key));
+        self.generic_visit_expr_call(node);
+    }
 
     fn visit_match_case(&mut self, node: ast::MatchCase) {
         for stmt in node.body {
@@ -167,6 +288,29 @@ struct ImportNamespaces<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catches_package_member_writes_through_module_objects() {
+        let members = ["serial_socket", "socket"];
+        assert!(mutates_member(
+            "probe.py",
+            "import sys\nsys.modules[__package__].socket = 'marker'\n",
+            &members,
+        )
+        .unwrap());
+        assert!(mutates_member(
+            "probe.py",
+            "import serial as package\nsetattr(package, 'serial_socket', 'marker')\n",
+            &members,
+        )
+        .unwrap());
+        assert!(!mutates_member(
+            "probe.py",
+            "import serial as package\nvalue = package.socket\npackage.buffer = value\n",
+            &members,
+        )
+        .unwrap());
+    }
 
     fn movement(old: &str, new: &str, into_init: bool) -> ModuleMove {
         ModuleMove {

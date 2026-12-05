@@ -6,7 +6,9 @@ use rustpython_parser::ast::{self, Expr, ExprContext, Stmt};
 use std::collections::BTreeSet;
 
 mod imports;
-pub use imports::{eager_imports, module_bindings, rewrite_imports, InitReexports, ModuleMove};
+pub use imports::{
+    eager_imports, module_bindings, mutates_member, rewrite_imports, InitReexports, ModuleMove,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NameOnly {}
@@ -30,6 +32,15 @@ pub fn check_merge_source(path: &str, existing: &str, incoming: &str) -> Result<
     let second = PythonAst::parse(incoming, path).map_err(|error| error.to_string())?;
     if !second.suite.iter().all(inert_definition) {
         return Err("merging would run the source's executable code during package import".into());
+    }
+    if !first
+        .suite
+        .iter()
+        .all(|stmt| inert_definition(stmt) || matches!(stmt, Stmt::Import(_) | Stmt::ImportFrom(_)))
+    {
+        return Err(
+            "the initializer executes code before the source declarations can be appended".into(),
+        );
     }
 
     let before = ScopeDefinitions::<NameOnly>::collect(&first.suite, None);

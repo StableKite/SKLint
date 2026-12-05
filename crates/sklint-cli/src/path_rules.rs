@@ -2,8 +2,8 @@ use regex::Regex;
 use sklint_core::config::{load_pyproject_for_file, parse_inline_config};
 use sklint_core::diagnostic::Span;
 use sklint_core::module_refactor::{
-    append_to_init, check_merge_source, eager_imports, module_bindings, rewrite_imports,
-    InitReexports, ModuleMove,
+    append_to_init, check_merge_source, eager_imports, module_bindings, mutates_member,
+    rewrite_imports, InitReexports, ModuleMove,
 };
 use sklint_core::{Diagnostic, EffectiveConfig, VscodeConfig};
 use std::collections::{BTreeMap, BTreeSet};
@@ -386,6 +386,24 @@ fn read_source(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|error| format!("{}: {error}", display(path)))
 }
 
+fn module_index<'a>(
+    root: &Path,
+    initializer: &Path,
+    originals: &'a BTreeMap<PathBuf, String>,
+) -> BTreeMap<String, &'a Path> {
+    originals
+        .keys()
+        .filter(|file| file.extension() == initializer.extension())
+        .filter_map(|file| module_path(root, file, false).map(|name| (name, file.as_path())))
+        .collect()
+}
+
+fn module_prefixes(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(name), |name| {
+        name.rsplit_once('.').map(|(parent, _)| parent)
+    })
+}
+
 fn check_package_member(edit: &Edit, originals: &BTreeMap<PathBuf, String>) -> Result<(), String> {
     let Some(parent) = edit.issue.path.parent() else {
         return Ok(());
@@ -399,6 +417,7 @@ fn check_package_member(edit: &Edit, originals: &BTreeMap<PathBuf, String>) -> R
     let new_name = (!edit.issue.into_init)
         .then(|| member(&edit.target).and_then(|name| name.to_str()))
         .flatten();
+    let members: Vec<_> = [old_name, new_name].into_iter().flatten().collect();
     for extension in ["py", "pyi"] {
         let init = parent.join(format!("__init__.{extension}"));
         if let Some(source) = originals.get(&init) {
@@ -410,15 +429,31 @@ fn check_package_member(edit: &Edit, originals: &BTreeMap<PathBuf, String>) -> R
                     display(&init)
                 ));
             }
-            if let Some(name) = [old_name, new_name]
-                .into_iter()
-                .flatten()
-                .find(|name| names.contains(*name))
-            {
+            if let Some(name) = members.iter().find(|name| names.contains(**name)) {
                 return Err(format!(
                     "{} already defines package member {name}",
                     display(&init)
                 ));
+            }
+            let root = &edit.issue.root;
+            let modules = module_index(root, &init, originals);
+            let mut pending = vec![init.as_path()];
+            let mut seen = BTreeSet::new();
+            while let Some(file) = pending.pop() {
+                if !seen.insert(file) {
+                    continue;
+                }
+                let source = &originals[file];
+                let path = display(file);
+                if mutates_member(&path, source, &members)? {
+                    return Err(format!(
+                        "{path} can assign a package member being relocated"
+                    ));
+                }
+                let package = package_for(root, file)?;
+                for imported in eager_imports(&path, source, &package)? {
+                    pending.extend(module_prefixes(&imported).filter_map(|name| modules.get(name)));
+                }
             }
         }
     }
@@ -440,11 +475,7 @@ fn check_initializer_order(
         .into_iter()
         .map(|name| format!("{package}.{name}"))
         .collect();
-    let modules: BTreeMap<_, _> = originals
-        .keys()
-        .filter(|file| file.extension() == edit.target.extension())
-        .filter_map(|file| module_path(root, file, false).map(|name| (name, file)))
-        .collect();
+    let modules = module_index(root, &edit.target, originals);
     let mut pending = vec![edit.target.as_path()];
     let mut seen = BTreeSet::new();
     while let Some(file) = pending.pop() {
@@ -454,8 +485,7 @@ fn check_initializer_order(
         let source = &originals[file];
         let package = package_for(root, file)?;
         for imported in eager_imports(&display(file), source, &package)? {
-            let mut module = imported.as_str();
-            loop {
+            for module in module_prefixes(&imported) {
                 if added.contains(module) || module == movement.old {
                     if file != edit.target {
                         return Err(format!(
@@ -468,10 +498,6 @@ fn check_initializer_order(
                 } else if let Some(path) = modules.get(module) {
                     pending.push(path);
                 }
-                let Some((parent, _)) = module.rsplit_once('.') else {
-                    break;
-                };
-                module = parent;
             }
         }
     }
@@ -876,10 +902,24 @@ mod tests {
             .unwrap_err()
             .contains("serial.Worker before the new definitions are available"));
         originals.insert(
+            dependency.clone(),
+            "import serial as package\nresult = package.Worker\n".into(),
+        );
+        assert!(check_initializer_order(&edit, &movement, &originals)
+            .unwrap_err()
+            .contains("serial.Worker before the new definitions are available"));
+        originals.insert(
             dependency,
             "def result():\n    from .serial import Worker\n    return Worker\n".into(),
         );
         assert!(check_initializer_order(&edit, &movement, &originals).is_ok());
+        originals
+            .get_mut(&root.join("serial/consumer.py"))
+            .unwrap()
+            .push_str("result()\n");
+        assert!(check_initializer_order(&edit, &movement, &originals)
+            .unwrap_err()
+            .contains("serial.serial before the new definitions are available"));
     }
 
     #[test]
