@@ -437,10 +437,10 @@ fn check_package_member(edit: &Edit, originals: &BTreeMap<PathBuf, String>) -> R
             }
             let root = &edit.issue.root;
             let modules = module_index(root, &init, originals);
-            let mut pending = vec![init.as_path()];
+            let mut pending = vec![(init.as_path(), false)];
             let mut seen = BTreeSet::new();
-            while let Some(file) = pending.pop() {
-                if !seen.insert(file) {
+            while let Some((file, dispatched)) = pending.pop() {
+                if !seen.insert((file, dispatched)) {
                     continue;
                 }
                 let source = &originals[file];
@@ -451,8 +451,14 @@ fn check_package_member(edit: &Edit, originals: &BTreeMap<PathBuf, String>) -> R
                     ));
                 }
                 let package = package_for(root, file)?;
-                for imported in eager_imports(&path, source, &package)? {
-                    pending.extend(module_prefixes(&imported).filter_map(|name| modules.get(name)));
+                let (dependencies, dispatches) =
+                    eager_imports(&path, source, &package, dispatched)?;
+                for imported in dependencies {
+                    pending.extend(
+                        module_prefixes(&imported)
+                            .filter_map(|name| modules.get(name))
+                            .map(|&path| (path, dispatches)),
+                    );
                 }
             }
         }
@@ -476,15 +482,17 @@ fn check_initializer_order(
         .map(|name| format!("{package}.{name}"))
         .collect();
     let modules = module_index(root, &edit.target, originals);
-    let mut pending = vec![edit.target.as_path()];
+    let mut pending = vec![(edit.target.as_path(), false)];
     let mut seen = BTreeSet::new();
-    while let Some(file) = pending.pop() {
-        if !seen.insert(file) {
+    while let Some((file, dispatched)) = pending.pop() {
+        if !seen.insert((file, dispatched)) {
             continue;
         }
         let source = &originals[file];
         let package = package_for(root, file)?;
-        for imported in eager_imports(&display(file), source, &package)? {
+        let (dependencies, dispatches) =
+            eager_imports(&display(file), source, &package, dispatched)?;
+        for imported in dependencies {
             for module in module_prefixes(&imported) {
                 if added.contains(module) || module == movement.old {
                     if file != edit.target {
@@ -495,8 +503,11 @@ fn check_initializer_order(
                         ));
                     }
                     // Direct re-exports are checked separately during the import rewrite.
-                } else if let Some(path) = modules.get(module) {
-                    pending.push(path);
+                } else if let Some(&path) = modules.get(module) {
+                    // Importing the partly initialized package does not run its body again.
+                    if path != edit.target {
+                        pending.push((path, dispatches));
+                    }
                 }
             }
         }
@@ -920,6 +931,17 @@ mod tests {
         assert!(check_initializer_order(&edit, &movement, &originals)
             .unwrap_err()
             .contains("serial.serial before the new definitions are available"));
+        originals.insert(
+            root.join("serial/consumer.py"),
+            "from . import helper\nresult = helper.read()\n".into(),
+        );
+        originals.insert(
+            root.join("serial/helper.py"),
+            "def read():\n    from . import Worker\n    return Worker\n".into(),
+        );
+        assert!(check_initializer_order(&edit, &movement, &originals)
+            .unwrap_err()
+            .contains("serial.Worker before the new definitions are available"));
     }
 
     #[test]

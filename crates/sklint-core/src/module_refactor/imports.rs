@@ -30,26 +30,31 @@ pub fn module_bindings(path: &str, source: &str) -> Result<BTreeSet<String>, Str
 }
 
 /// Module names and qualified package members referenced during initialization.
-pub fn eager_imports(path: &str, source: &str, package: &str) -> Result<BTreeSet<String>, String> {
+pub fn eager_imports(
+    path: &str,
+    source: &str,
+    package: &str,
+    inspect_bodies: bool,
+) -> Result<(BTreeSet<String>, bool), String> {
     let ast = PythonAst::parse(source, path).map_err(|error| error.to_string())?;
     let mut imports = EagerImports {
         package,
         modules: BTreeSet::new(),
         aliases: BTreeMap::new(),
-        inspect_bodies: false,
+        inspect_bodies,
         calls_code: false,
     };
     for stmt in &ast.suite {
         imports.visit_stmt(stmt.clone());
     }
-    if imports.calls_code {
+    if imports.calls_code && !inspect_bodies {
         // A top-level call may invoke a function defined in this module.
         imports.inspect_bodies = true;
         for stmt in ast.suite {
             imports.visit_stmt(stmt);
         }
     }
-    Ok(imports.modules)
+    Ok((imports.modules, imports.calls_code || inspect_bodies))
 }
 
 struct EagerImports<'a> {
