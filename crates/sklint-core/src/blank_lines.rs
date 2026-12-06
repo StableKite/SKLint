@@ -122,7 +122,7 @@ fn parse_nodes(lines: &[String]) -> Vec<Node> {
         };
         let start = idx + 1;
         let indent = indent_width(line);
-        let group_start = decorator_group_start(lines, start);
+        let group_start = declaration_group_start(lines, start);
         let body_end = block_end(lines, start, indent);
         let end_nonblank = last_nonblank_in_range(lines, start, body_end).unwrap_or(start);
         nodes.push(Node {
@@ -189,12 +189,15 @@ fn indent_width(line: &str) -> usize {
         .sum()
 }
 
-fn decorator_group_start(lines: &[String], start: usize) -> usize {
+fn declaration_group_start(lines: &[String], start: usize) -> usize {
     let indent = indent_width(&lines[start - 1]);
     let mut line_no = start;
     while line_no > 1 {
         let prev = &lines[line_no - 2];
-        if prev.trim_start().starts_with('@') && indent_width(prev) == indent {
+        let content = prev.trim_start();
+        if indent_width(prev) == indent
+            && (content.starts_with('@') || content.starts_with("# skbind: "))
+        {
             line_no -= 1;
         } else {
             break;
@@ -1419,6 +1422,31 @@ mod tests {
     fn catches_public_top_level_spacing() {
         let source = "def a():\n    pass\n\ndef b():\n    pass";
         assert!(codes(source).contains(&"SK306".to_string()));
+    }
+
+    #[test]
+    fn sk306_preserves_skbind_declaration_directives() {
+        let declaration_blocks = [
+            "# skbind: symbol sdk::right\ndef right() -> None: ...",
+            "# skbind: symbol sdk::\n# skbind: >right\n# skbind: type return nb.ReleaseGIL\ndef right() -> None: ...",
+        ];
+        let config = EffectiveConfig::resolve(
+            &VscodeConfig::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        for block in declaration_blocks {
+            let expected = format!("def left() -> None: ...\n\n\n\n{block}");
+            let path = PathBuf::from("example.pyi");
+            let accepted = run_blank_line_rules(&path, &expected, &config);
+            assert!(!accepted.iter().any(|diag| diag.code == "SK306"));
+
+            let source = format!("def left() -> None: ...\n\n\n{block}");
+            let diagnostics = run_blank_line_rules(&path, &source, &config);
+            assert!(diagnostics.iter().any(|diag| diag.code == "SK306"));
+            let formatted = format_source(path, source, VscodeConfig::default());
+            assert_eq!(formatted.source, expected);
+        }
     }
 
     #[test]
