@@ -1282,7 +1282,19 @@ impl<'a> Visitor<'a> {
         } else {
             !facts.has_raise && !facts.has_implicit_exception_path && !has_allowed_propagation_path
         };
-        if no_runtime_exception_source && doc.parsed.has_raises_section && !is_abstract(function) {
+        // A native stub may consist entirely of its docstring.
+        let is_doc_only_pyi = Path::new(&self.display_path)
+            .extension()
+            .is_some_and(|extension| extension == "pyi")
+            && matches!(
+                function.body(),
+                [Stmt::Expr(expr)] if string_constant(&expr.value).is_some()
+            );
+        if no_runtime_exception_source
+            && doc.parsed.has_raises_section
+            && !is_abstract(function)
+            && !is_doc_only_pyi
+        {
             self.push(
                 "SKD502",
                 line,
@@ -5434,6 +5446,33 @@ def inverse(value: float) -> float:
     return 1 / value
 "#;
         assert!(!codes(source).contains(&"SKD502".to_string()));
+    }
+
+    #[test]
+    fn doc_only_signature_can_describe_native_exceptions() {
+        let signature = r#"
+def load() -> None:
+    """Load the native data.
+
+    Raises:
+        RuntimeError: If the native provider is unavailable.
+    """
+"#;
+        let config = strict_config();
+        let diagnostics = |filename: &str, input: &str| {
+            run_pydoclint_rules(Path::new(filename), input, &config)
+                .into_iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>()
+        };
+        assert!(!diagnostics("native.pyi", signature).contains(&"SKD502".to_string()));
+        assert!(diagnostics("ordinary.py", signature).contains(&"SKD502".to_string()));
+
+        let body = format!("{signature}    return None\n");
+        assert!(diagnostics("concrete.pyi", &body).contains(&"SKD502".to_string()));
+
+        let mismatched = format!("{signature}    raise ValueError\n");
+        assert!(diagnostics("raises.pyi", &mismatched).contains(&"SKD503".to_string()));
     }
 
     #[test]

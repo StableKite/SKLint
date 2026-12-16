@@ -312,7 +312,7 @@ fn indent_width(line: &str) -> usize {
 
 fn run_print_statement(display_path: &str, lines: &[LineInfo], diagnostics: &mut Vec<Diagnostic>) {
     for line in lines {
-        if is_inside_main_block(line, lines) {
+        if !line.code.contains("print") || is_inside_main_block(line, lines) {
             continue;
         }
         let mut start = 0usize;
@@ -638,42 +638,59 @@ fn update_bracket_stack(
 
 fn run_trailing_comma(display_path: &str, lines: &[LineInfo], diagnostics: &mut Vec<Diagnostic>) {
     let comma_sources: Vec<String> = lines.iter().map(|line| line.code.clone()).collect();
+    let mut frames = Vec::new();
 
     for (line_idx, line) in lines.iter().enumerate() {
-        let comma_source = &comma_sources[line_idx];
-        let mut search_start = 0usize;
-        while let Some(pos) = comma_source[search_start..].find(',') {
-            let byte = search_start + pos;
-            if !is_inside_import_block(lines, line_idx, byte)
-                && matches!(
-                    next_significant_char_after_texts(&comma_sources, line_idx, byte + 1),
-                    Some(')' | ']' | '}')
-                )
-                && !is_single_item_tuple_trailing_comma(&comma_sources, line_idx, byte)
-            {
-                let col = byte_to_column(&line.text, byte);
-                diagnostics.push(
-                    Diagnostic::new(
-                        "SK404",
-                        "Trailing commas are not allowed",
-                        display_path,
-                        Span::new(line.no, col, line.no, col + 1),
-                        "warning",
-                    )
-                    .with_fix(Fix {
-                        safe: true,
-                        message: "Remove trailing comma".to_string(),
-                        replacement: String::new(),
-                        start_line: line.no,
-                        start_column: col,
-                        end_line: line.no,
-                        end_column: col + 1,
-                    }),
-                );
+        for (byte, ch) in comma_sources[line_idx].char_indices() {
+            match ch {
+                '(' | '[' | '{' => frames.push(BracketFrame {
+                    opener: ch,
+                    line_idx,
+                    byte_idx: byte,
+                }),
+                ')' | ']' | '}' => {
+                    frames.pop();
+                }
+                ',' if trailing_comma_needs_fix(&comma_sources, line_idx, byte, frames.last()) => {
+                    let col = byte_to_column(&line.text, byte);
+                    diagnostics.push(
+                        Diagnostic::new(
+                            "SK404",
+                            "Trailing commas are not allowed",
+                            display_path,
+                            Span::new(line.no, col, line.no, col + 1),
+                            "warning",
+                        )
+                        .with_fix(Fix {
+                            safe: true,
+                            message: "Remove trailing comma".to_string(),
+                            replacement: String::new(),
+                            start_line: line.no,
+                            start_column: col,
+                            end_line: line.no,
+                            end_column: col + 1,
+                        }),
+                    );
+                }
+                _ => {}
             }
-            search_start = byte + 1;
         }
     }
+}
+
+fn trailing_comma_needs_fix(
+    lines: &[String],
+    line_idx: usize,
+    byte: usize,
+    frame: Option<&BracketFrame>,
+) -> bool {
+    matches!(
+        next_significant_char_after_texts(lines, line_idx, byte + 1),
+        Some(')' | ']' | '}')
+    ) && !frame.is_some_and(|frame| {
+        is_import_opener(&lines[frame.line_idx], frame.byte_idx)
+            || is_single_item_tuple_trailing_comma(lines, line_idx, byte, frame)
+    })
 }
 
 fn next_significant_char_after_texts(
@@ -699,21 +716,6 @@ struct BracketFrame {
     byte_idx: usize,
 }
 
-fn is_inside_import_block(lines: &[LineInfo], line_idx: usize, byte_idx: usize) -> bool {
-    let frames = bracket_stack_before(
-        &lines
-            .iter()
-            .map(|line| line.code.clone())
-            .collect::<Vec<_>>(),
-        line_idx,
-        byte_idx,
-    );
-    frames
-        .last()
-        .map(|frame| is_import_opener(&lines[frame.line_idx].code, frame.byte_idx))
-        .unwrap_or(false)
-}
-
 fn is_import_opener(code: &str, open_byte: usize) -> bool {
     let prefix = code[..open_byte].trim_start();
     prefix.starts_with("from ") && prefix.contains(" import")
@@ -723,13 +725,8 @@ fn is_single_item_tuple_trailing_comma(
     lines: &[String],
     comma_line_idx: usize,
     comma_byte: usize,
+    frame: &BracketFrame,
 ) -> bool {
-    let Some(frame) = bracket_stack_before(lines, comma_line_idx, comma_byte)
-        .last()
-        .copied()
-    else {
-        return false;
-    };
     if frame.opener != '(' {
         return false;
     }
@@ -748,30 +745,6 @@ fn is_single_item_tuple_trailing_comma(
             comma_line_idx,
             comma_byte,
         )
-}
-
-fn bracket_stack_before(lines: &[String], line_idx: usize, byte_idx: usize) -> Vec<BracketFrame> {
-    let mut stack: Vec<BracketFrame> = Vec::new();
-    for (idx, line) in lines.iter().enumerate().take(line_idx + 1) {
-        let mut end = line.len();
-        if idx == line_idx {
-            end = byte_idx.min(end);
-        }
-        for (pos, ch) in line[..end].char_indices() {
-            match ch {
-                '(' | '[' | '{' => stack.push(BracketFrame {
-                    opener: ch,
-                    line_idx: idx,
-                    byte_idx: pos,
-                }),
-                ')' | ']' | '}' => {
-                    stack.pop();
-                }
-                _ => {}
-            }
-        }
-    }
-    stack
 }
 
 fn matching_close_after(
@@ -1106,29 +1079,51 @@ fn run_top_level_definition_order(
     let mut top: Vec<&DefInfo> = defs.iter().filter(|def| def.indent == 0).collect();
     top.sort_by_key(|def| def.start);
     let mut first_bindings = BTreeSet::new();
-    for def in &top {
-        // A definition binds its name; a later overload or redefinition does
-        // not turn that earlier declaration (or a call after it) into a use
-        // before the first binding. Check each name at its earliest definition.
-        if def.name.starts_with('_') || !first_bindings.insert(def.name.as_str()) {
+    // A definition binds its name even when it is followed by an overload.
+    top.retain(|def| !def.name.starts_with('_') && first_bindings.insert(def.name.as_str()));
+    let starts = top
+        .iter()
+        .map(|def| (def.name.as_str(), def.start))
+        .collect();
+    let references = first_eager_references(lines, defs, &starts);
+    for def in top {
+        let Some(line) = references.get(def.name.as_str()) else {
             continue;
-        }
-        for line in lines.iter().take(def.start.saturating_sub(1)) {
-            if line_is_in_deferred_function_body(line.no, lines, defs) {
-                continue;
-            }
-            if contains_top_level_definition_reference(&line.code, &def.name) {
-                diagnostics.push(Diagnostic::new(
-                    "SK505",
-                    "Definitions must appear before their first eager use",
-                    display_path,
-                    Span::new(line.no, 1, line.no, line.text.chars().count().max(1)),
-                    "warning",
-                ));
-                break;
+        };
+        diagnostics.push(Diagnostic::new(
+            "SK505",
+            "Definitions must appear before their first eager use",
+            display_path,
+            Span::new(line.no, 1, line.no, line.text.chars().count().max(1)),
+            "warning",
+        ));
+    }
+}
+
+fn first_eager_references<'a>(
+    lines: &'a [LineInfo],
+    defs: &[DefInfo],
+    starts: &HashMap<&str, usize>,
+) -> HashMap<&'a str, &'a LineInfo> {
+    let mut references = HashMap::new();
+    let before_last_definition = starts
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
+    for line in lines.iter().take(before_last_definition) {
+        for name in line.code.split(|ch| !is_identifier_continue(ch)) {
+            if starts.get(name).is_some_and(|start| line.no < *start)
+                && !references.contains_key(name)
+                && contains_top_level_definition_reference(&line.code, name)
+                && !line_is_in_deferred_function_body(line.no, lines, defs)
+            {
+                references.insert(name, line);
             }
         }
     }
+    references
 }
 
 fn line_is_in_deferred_function_body(line_no: usize, lines: &[LineInfo], defs: &[DefInfo]) -> bool {
@@ -3582,6 +3577,23 @@ print(sys.executable)
     fn sk404_reports_call_trailing_comma_even_with_single_argument() {
         let found = codes("result = call(value,)\n", false);
         assert!(found.contains(&"SK404".to_string()));
+    }
+
+    #[test]
+    fn sk404_tracks_nested_frames_across_lines() {
+        let report = analyze(AnalysisInput {
+            path: PathBuf::from("example.py"),
+            source: "from pathlib import (\n    Path,\n)\nvalue = (\n    ['é',],\n)\nresult = call(\n    value,\n)"
+                .to_string(),
+            vscode_config: VscodeConfig::default(),
+        });
+        let lines: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "SK404")
+            .map(|diagnostic| diagnostic.line)
+            .collect();
+        assert_eq!(lines, [5, 8]);
     }
 
     #[test]
