@@ -1,10 +1,11 @@
 use regex::Regex;
 use sklint_core::config::{load_pyproject_for_file, parse_inline_config};
-use sklint_core::diagnostic::Span;
 use sklint_core::module_refactor::{
     append_to_init, check_merge_source, eager_imports, module_bindings, mutates_member,
     rewrite_imports, InitReexports, ModuleMove,
 };
+use sklint_core::path_rules::{display, project_root, repetition, Repetition, CODE};
+use sklint_core::suppression::SuppressionState;
 use sklint_core::{Diagnostic, EffectiveConfig, VscodeConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -14,115 +15,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const CODE: &str = "SK516";
-
-#[derive(Debug)]
-struct Repetition {
-    path: PathBuf,
-    target: Option<PathBuf>,
-    root: PathBuf,
-    directory: bool,
-    into_init: bool,
-}
-
-impl Repetition {
-    fn diagnostic(&self) -> Diagnostic {
-        let path = display(&self.path);
-        let message = self.target.as_ref().map_or_else(
-            || "Directory name consists entirely of words from its ancestors".to_owned(),
-            |target| {
-                format!(
-                    "Path name repeats words from its ancestors; use {}",
-                    display(target)
-                )
-            },
-        );
-        Diagnostic::new(CODE, message, path, Span::new(1, 1, 1, 1), "warning")
-    }
-}
-
-fn display(path: &Path) -> String {
-    env::current_dir()
-        .ok()
-        .and_then(|cwd| path.strip_prefix(cwd).ok().map(Path::to_path_buf))
-        .unwrap_or_else(|| path.to_path_buf())
-        .display()
-        .to_string()
-}
-
-fn words(name: &str) -> impl Iterator<Item = &str> {
-    name.split(['_', '-']).filter(|word| !word.is_empty())
-}
-
-fn repetition(path: &Path, root: &Path, directory: bool) -> Option<Repetition> {
-    let name = if directory {
-        path.file_name()?
-    } else {
-        path.file_stem()?
-    }
-    .to_str()?;
-    if name.starts_with("__") && name.ends_with("__") {
-        return None;
-    }
-    let mut ancestors = BTreeSet::new();
-    for piece in path.parent()?.strip_prefix(root).ok()?.components() {
-        ancestors.extend(words(piece.as_os_str().to_str()?).map(str::to_lowercase));
-    }
-    let all: Vec<_> = words(name).collect();
-    let remaining: Vec<_> = all
-        .iter()
-        .copied()
-        .filter(|word| !ancestors.contains(&word.to_lowercase()))
-        .collect();
-    if remaining.len() == all.len() {
-        return None;
-    }
-    let into_init = remaining.is_empty() && !directory;
-    let target = if into_init {
-        Some(
-            path.with_file_name("__init__")
-                .with_extension(path.extension()?),
-        )
-    } else if remaining.is_empty() {
-        None
-    } else {
-        let separator = if name.trim_start_matches('_').contains('_') {
-            "_"
-        } else {
-            "-"
-        };
-        let leading = &name[..name.len() - name.trim_start_matches('_').len()];
-        let file_name = format!("{leading}{}", remaining.join(separator));
-        Some(path.with_file_name(if directory {
-            file_name
-        } else {
-            format!("{file_name}.{}", path.extension()?.to_str()?)
-        }))
-    };
-    Some(Repetition {
-        path: path.to_path_buf(),
-        target,
-        root: root.to_path_buf(),
-        directory,
-        into_init,
-    })
-}
-
-fn project_root(input: &Path, directory: bool, cwd: &Path) -> Option<PathBuf> {
-    let start = if directory { input } else { input.parent()? };
-    start
-        .ancestors()
-        .find(|path| path.join("pyproject.toml").is_file() || path.join(".git").exists())
-        .or_else(|| {
-            if start.starts_with(cwd) {
-                Some(cwd)
-            } else {
-                start.parent()
-            }
-        })
-        .map(Path::to_path_buf)
-}
-
 fn excluded(path: &Path, exclude: Option<&Regex>) -> bool {
     exclude.is_some_and(|rule| rule.is_match(&display(path).replace('\\', "/")))
 }
@@ -131,6 +23,7 @@ fn problem_paths(
     inputs: &[PathBuf],
     config: &VscodeConfig,
     exclude: Option<&Regex>,
+    include_modules: bool,
 ) -> Result<Vec<Repetition>, String> {
     let cwd = env::current_dir().map_err(|error| error.to_string())?;
     let mut found = BTreeMap::new();
@@ -147,6 +40,8 @@ fn problem_paths(
         let mut paths = BTreeMap::new();
         if directory {
             paths.insert(input.clone(), true);
+        } else if !include_modules {
+            continue;
         }
         for file in crate::files_for_path(&input)? {
             if excluded(&file, exclude) {
@@ -161,7 +56,9 @@ fn problem_paths(
                     paths.insert(ancestor.to_path_buf(), true);
                 }
             }
-            paths.insert(file, false);
+            if include_modules {
+                paths.insert(file, false);
+            }
         }
         for (path, directory) in paths {
             let start = if directory {
@@ -184,12 +81,18 @@ fn problem_paths(
             if !project.errors.is_empty() {
                 return Err(format!("{}: {}", display(&path), project.errors.join("; ")));
             }
-            let inline = if directory {
-                Default::default()
+            let source = if directory {
+                String::new()
             } else {
-                parse_inline_config(&fs::read_to_string(&path).unwrap_or_default())
+                fs::read_to_string(&path).map_err(|error| format!("{}: {error}", display(&path)))?
             };
-            if EffectiveConfig::resolve(config, &project, &inline).is_enabled(CODE) {
+            let inline = parse_inline_config(&source);
+            if EffectiveConfig::resolve(config, &project, &inline).is_enabled(CODE)
+                && (directory
+                    || SuppressionState::parse(&source)
+                        .responsible_match_for(1, CODE, None)
+                        .is_none())
+            {
                 found.insert(path, candidate);
             }
         }
@@ -202,9 +105,9 @@ pub(super) fn check(
     config: &VscodeConfig,
     exclude: &Regex,
 ) -> Result<Vec<Diagnostic>, String> {
-    Ok(problem_paths(inputs, config, Some(exclude))?
+    Ok(problem_paths(inputs, config, Some(exclude), false)?
         .iter()
-        .map(Repetition::diagnostic)
+        .map(|issue| issue.diagnostic(display(&issue.path)))
         .collect())
 }
 
@@ -729,7 +632,7 @@ pub(super) fn format(
     if inputs.iter().any(|path| path == Path::new("-")) {
         return Err("--rename-paths requires filesystem input".into());
     }
-    let issues = problem_paths(inputs, config, None)?;
+    let issues = problem_paths(inputs, config, None, true)?;
     let roots: BTreeSet<_> = issues.iter().map(|issue| issue.root.clone()).collect();
     let mut locks = Vec::new();
     if !check {
@@ -1007,6 +910,35 @@ mod tests {
         let second = lock_project(&root).expect("lock available again");
         drop(second);
         fs::remove_dir(&root).expect("remove empty scratch project");
+    }
+
+    #[test]
+    fn path_format_honors_module_suppressions_and_updates_other_imports() {
+        let root = env::temp_dir().join(format!("sklint-path-suppression-{}", std::process::id()));
+        fs::create_dir_all(root.join("serial")).unwrap();
+        fs::write(root.join("pyproject.toml"), "").unwrap();
+        fs::write(root.join("serial/__init__.py"), "").unwrap();
+        let suppressed = root.join("serial/serial_socket.py");
+        let body = "# sklint: noqa: SK516\nVALUE = 1\n";
+        fs::write(&suppressed, body).unwrap();
+        let to_move = root.join("serial/serial_wire.pyi");
+        fs::write(&to_move, "class Wire: ...\n").unwrap();
+        let caller = root.join("caller.pyi");
+        fs::write(&caller, "from serial.serial_wire import Wire\n").unwrap();
+
+        let inputs = [root.clone()];
+        let config = VscodeConfig::default();
+        assert_eq!(format(&inputs, &config, true).unwrap(), 1);
+        assert!(to_move.is_file());
+        assert_eq!(format(&inputs, &config, false).unwrap(), 0);
+        assert_eq!(fs::read_to_string(suppressed).unwrap(), body);
+        assert!(root.join("serial/wire.pyi").is_file());
+        assert_eq!(
+            fs::read_to_string(caller).unwrap(),
+            "from serial.wire import Wire\n"
+        );
+        assert_eq!(format(&inputs, &config, true).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

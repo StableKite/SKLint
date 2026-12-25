@@ -33,7 +33,9 @@ pub fn analyze(input: AnalysisInput) -> AnalysisReport {
     let mut suppressions = SuppressionState::parse(&input.source);
     let mut visible = Vec::new();
 
-    for diagnostic in run_rules(&input.path, &input.source, &config) {
+    let (diagnostics, parsed) = run_rules(&input.path, &input.source, &config);
+
+    for diagnostic in diagnostics {
         if diagnostic.code == "SK805" {
             visible.push(diagnostic);
             continue;
@@ -49,7 +51,7 @@ pub fn analyze(input: AnalysisInput) -> AnalysisReport {
         }
     }
 
-    if config.is_enabled("SK900") {
+    if parsed && config.is_enabled("SK900") {
         for suppression in suppressions.suppressions.clone() {
             let selectors = if suppression.codes.is_empty() {
                 vec![None]
@@ -450,12 +452,16 @@ fn contains_disabled_pyright_report(body: &str) -> bool {
     })
 }
 
-fn run_rules(path: &Path, source: &str, config: &EffectiveConfig) -> Vec<Diagnostic> {
+fn run_rules(path: &Path, source: &str, config: &EffectiveConfig) -> (Vec<Diagnostic>, bool) {
     let mut diagnostics = Vec::new();
     let display_path = path.display().to_string();
 
     if config.strict {
         diagnostics.extend(run_file_wide_suppression_rule(path, source));
+    }
+
+    if config.is_enabled(crate::path_rules::CODE) {
+        diagnostics.extend(crate::path_rules::check_module(path));
     }
 
     if config.is_enabled("SK001") {
@@ -518,7 +524,9 @@ fn run_rules(path: &Path, source: &str, config: &EffectiveConfig) -> Vec<Diagnos
         }
     }
 
-    match PythonAst::parse(source, &display_path) {
+    let ast = PythonAst::parse(source, &display_path);
+    let parsed = ast.is_ok();
+    match ast {
         Ok(ast) => {
             if config.is_enabled("SK512") {
                 diagnostics.extend(crate::strong_cycles::check(&ast, source, &display_path, config.strong_cycle_fixes));
@@ -562,7 +570,7 @@ fn run_rules(path: &Path, source: &str, config: &EffectiveConfig) -> Vec<Diagnos
     diagnostics.extend(run_magic_constant_rule(path, source, config));
     diagnostics.extend(run_syntax_rules(path, source, config));
 
-    diagnostics
+    (diagnostics, parsed)
 }
 
 #[cfg(test)]
@@ -767,6 +775,46 @@ def f(a, b: int):
         let report = analyze(input("print('debug')  # noqa: SK201\n"));
         assert!(report.diagnostics.iter().all(|diag| diag.code != "SK201"));
         assert!(report.diagnostics.iter().all(|diag| diag.code != "SK900"));
+    }
+
+    #[test]
+    fn sk516_and_sk900_share_suppression_usage() {
+        let root = std::env::temp_dir().join(format!("sklint-module-rules-{}", std::process::id()));
+        fs::create_dir_all(root.join("serial")).unwrap();
+        fs::write(root.join("pyproject.toml"), "").unwrap();
+        let source = "VALUE = 1  # noqa: SK516, SK001, F401".to_owned();
+
+        for extension in ["py", "pyi"] {
+            let path = root.join(format!("serial/serial_socket.{extension}"));
+            let report = analyze(AnalysisInput {
+                path: path.clone(),
+                source: source.clone(),
+                vscode_config: VscodeConfig::default(),
+            });
+            assert!(report.diagnostics.iter().all(|d| d.code != "SK516"));
+            let unused: Vec<_> = report
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "SK900")
+                .collect();
+            assert_eq!(unused.len(), 1);
+            assert!(unused[0].message.contains("`SK001`"));
+            let formatted =
+                crate::formatter::format_source(path, source.clone(), VscodeConfig::default());
+            assert_eq!(formatted.source, "VALUE = 1  # noqa: SK516, F401");
+
+            let renamed = root.join(format!("serial/socket.{extension}"));
+            let formatted =
+                crate::formatter::format_source(renamed, formatted.source, VscodeConfig::default());
+            assert_eq!(formatted.source, "VALUE = 1  # noqa: F401");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sk900_does_not_claim_a_suppression_is_unused_when_syntax_cannot_be_analyzed() {
+        let report = analyze(input("def broken(  # noqa: SK515\n"));
+        assert!(report.diagnostics.iter().all(|d| d.code != "SK900"));
     }
 
     #[test]

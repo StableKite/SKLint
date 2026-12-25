@@ -22,6 +22,7 @@ mod lazy_imports;
 mod lexical_bindings;
 pub mod magic_constants;
 pub mod module_refactor;
+pub mod path_rules;
 #[cfg(test)]
 mod pep758_tests;
 mod pep810;
