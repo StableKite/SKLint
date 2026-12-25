@@ -24,7 +24,7 @@ env:
 jobs:
   windows_x86_64:
     name: Windows x86_64 / native wheel and canonical sdist validation
-    runs-on: windows-latest
+    runs-on: ${{ fromJSON((github.repository == 'StableKite/SKLint' && github.ref == 'refs/heads/main' && vars.SKLINT_SELF_HOSTED_SHA == github.sha && '{"group":"sklint-release-ci-temp","labels":"sklint-win-x64"}') || '"windows-latest"') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -116,12 +116,17 @@ jobs:
 
   glibc_x86_64:
     name: Linux glibc x86_64 / native wheel and full release validation
-    runs-on: ubuntu-22.04
+    runs-on: ${{ fromJSON((github.repository == 'StableKite/SKLint' && github.ref == 'refs/heads/main' && vars.SKLINT_SELF_HOSTED_SHA == github.sha && '{"group":"sklint-release-ci-temp","labels":"sklint-jammy-x64"}') || '"ubuntu-22.04"') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Set up CI Python
         uses: ./.github/actions/setup-ci-python
+      - name: Set up Node.js on the release runner
+        if: runner.environment == 'self-hosted'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
       - name: Verify package versions
         run: python .github/scripts/ci_sklint.py verify-versions
       - name: Install exact Rust toolchain
@@ -227,7 +232,7 @@ jobs:
 
   glibc_aarch64:
     name: Linux glibc aarch64 / native wheel validation
-    runs-on: ubuntu-22.04-arm
+    runs-on: ${{ fromJSON((github.repository == 'StableKite/SKLint' && github.ref == 'refs/heads/main' && vars.SKLINT_SELF_HOSTED_SHA == github.sha && '{"group":"sklint-release-ci-temp","labels":"sklint-jammy-arm64"}') || '"ubuntu-22.04-arm"') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -305,7 +310,7 @@ jobs:
 
   musl_x86_64:
     name: Linux musl x86_64 / native wheel validation
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((github.repository == 'StableKite/SKLint' && github.ref == 'refs/heads/main' && vars.SKLINT_SELF_HOSTED_SHA == github.sha && '{"group":"sklint-release-ci-temp","labels":"sklint-noble-x64"}') || '"ubuntu-24.04"') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -313,9 +318,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm \
+          mount_args=(-v "$PWD:/src" -w /src)
+          if [[ -n "${SKLINT_CI_DOCKER_VOLUME:-}" ]]; then
+            mount_args=(--mount "type=volume,source=$SKLINT_CI_DOCKER_VOLUME,target=/runner/jobs" -w "$PWD")
+          fi
+          docker run --rm --platform linux/amd64 \
             -e PACKAGE_VERSION -e PYTHON_JIT -e GITHUB_SHA -e RUST_TOOLCHAIN -e EXPECTED_RUSTC \
-            -v "$PWD:/src" -w /src alpine:3.24 sh -euxc '
+            "${mount_args[@]}" alpine:3.24 sh -euxc '
               apk add --no-cache bash curl ca-certificates libstdc++ jq build-base musl-dev linux-headers git
               curl -LsSf https://astral.sh/uv/install.sh | sh
               export PATH="/root/.local/bin:$PATH"
@@ -375,7 +384,7 @@ jobs:
 
   musl_aarch64:
     name: Linux musl aarch64 / native wheel validation
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ fromJSON((github.repository == 'StableKite/SKLint' && github.ref == 'refs/heads/main' && vars.SKLINT_SELF_HOSTED_SHA == github.sha && '{"group":"sklint-release-ci-temp","labels":"sklint-noble-arm64"}') || '"ubuntu-24.04-arm"') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -383,9 +392,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm \
+          mount_args=(-v "$PWD:/src" -w /src)
+          if [[ -n "${SKLINT_CI_DOCKER_VOLUME:-}" ]]; then
+            mount_args=(--mount "type=volume,source=$SKLINT_CI_DOCKER_VOLUME,target=/runner/jobs" -w "$PWD")
+          fi
+          docker run --rm --platform linux/arm64 \
             -e PACKAGE_VERSION -e PYTHON_JIT -e GITHUB_SHA -e RUST_TOOLCHAIN -e EXPECTED_RUSTC \
-            -v "$PWD:/src" -w /src alpine:3.24 sh -euxc '
+            "${mount_args[@]}" alpine:3.24 sh -euxc '
               apk add --no-cache bash curl ca-certificates libstdc++ jq build-base musl-dev linux-headers git
               curl -LsSf https://astral.sh/uv/install.sh | sh
               export PATH="/root/.local/bin:$PATH"
@@ -445,7 +458,7 @@ jobs:
 
   publish:
     name: Validate publication intent and publish the exact checked set
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((github.repository == 'StableKite/SKLint' && github.ref == 'refs/heads/main' && vars.SKLINT_SELF_HOSTED_SHA == github.sha && '{"group":"sklint-release-ci-temp","labels":"sklint-publisher"}') || '"ubuntu-24.04"') }}
     needs:
       - windows_x86_64
       - glibc_x86_64
