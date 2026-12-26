@@ -164,12 +164,24 @@ pub fn cpython_syntax_status(source: &str) -> SyntaxOracleStatus {
         return SyntaxOracleStatus::Unavailable;
     }
 
-    // The compatibility oracle must understand the newest grammar SKLint
-    // claims to accept.  An older host Python rejecting newer syntax is an
-    // infrastructure/version mismatch, not proof that the user's source is
-    // invalid. Exit 86 is reserved for that state and maps to `Unavailable`.
-    const ORACLE_TOO_OLD_EXIT: i32 = 86;
-    const SCRIPT: &str = "import sys,pathlib; sys.exit(86) if sys.version_info < (3,13) else compile(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'),sys.argv[1],'exec',dont_inherit=True)";
+    // Only the helper's explicit SyntaxError exit proves invalid syntax. A
+    // launcher can report that it could not start Python as a child exit code
+    // (for example 127) instead of returning an error from spawn().
+    const ORACLE_INVALID_SYNTAX_EXIT: i32 = 87;
+    const SCRIPT: &str = r#"
+import pathlib
+import sys
+
+if sys.version_info < (3, 13):
+    sys.exit(86)
+
+filename = sys.argv[1]
+source = pathlib.Path(filename).read_text(encoding="utf-8")
+try:
+    compile(source, filename, "exec", dont_inherit=True)
+except SyntaxError:
+    sys.exit(87)
+"#;
     let path_arg = temp_path.to_string_lossy().into_owned();
     let candidates = if let Some(program) = interpreter_override.as_ref() {
         vec![(
@@ -227,10 +239,7 @@ pub fn cpython_syntax_status(source: &str) -> SyntaxOracleStatus {
             result = SyntaxOracleStatus::Valid;
             break;
         }
-        if status.code() == Some(ORACLE_TOO_OLD_EXIT) {
-            continue;
-        }
-        saw_completed_rejection = true;
+        saw_completed_rejection |= status.code() == Some(ORACLE_INVALID_SYNTAX_EXIT);
     }
 
     if result != SyntaxOracleStatus::Valid {

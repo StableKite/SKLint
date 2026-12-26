@@ -192,19 +192,25 @@ def invoke(callback: Callable[[], None]) -> int:
         path.write_bytes(source.encode("utf-8"))
         env = dict(os.environ, PATH="")
         env.pop("SKLINT_PYTHON", None)
-        for explicit_missing in (False, True):
-            if explicit_missing:
-                missing = root / "not-created-python"
-                assert not missing.exists()
-                env["SKLINT_PYTHON"] = str(missing)
+        missing = root / "not-created-python"
+        assert not missing.exists()
+        oracles = [(None, "SK902"), (missing, "SK903")]
+        if os.name == "posix":
+            launcher = root / "failed-python-launcher"
+            launcher.write_bytes(b"#!/bin/sh\nexit 127\n")
+            launcher.chmod(0o700)
+            oracles.append((launcher, "SK903"))
+        for interpreter, expected in oracles:
+            if interpreter is not None:
+                env["SKLINT_PYTHON"] = str(interpreter)
             checked = subprocess.run(
                 [sys.executable, "-m", "sklint", "check", "--format", "json", str(path)],
                 env=env, capture_output=True, text=True,
             )
             codes = {entry["code"] for entry in json.loads(checked.stdout)["diagnostics"]}
-            expected, absent = ("SK903", "SK902") if explicit_missing else ("SK902", "SK903")
-            if expected not in codes or absent in codes or checked.returncode != 1:
-                raise SystemExit(f"Real interpreter/default-or-explicit oracle mismatch: {codes}")
+            syntax_codes = codes & {"SK902", "SK903", "SKD002"}
+            if syntax_codes != {expected} or checked.returncode != 1:
+                raise SystemExit(f"Syntax oracle mismatch for {interpreter}: {codes}")
     print("SKLint installed Python 3.15 AST and real interpreter oracle: PASS")
 
 
